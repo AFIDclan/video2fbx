@@ -1,0 +1,218 @@
+diff --git a/models/sam3/sam3/model/edt_dispatch.py b/models/sam3/sam3/model/edt_dispatch.py
+new file mode 100644
+index 0000000..9154436
+--- /dev/null
++++ b/models/sam3/sam3/model/edt_dispatch.py
+@@ -0,0 +1,32 @@
++"""EDT dispatcher: Triton kernel when usable, otherwise OpenCV on CPU.
++
++Triton is not available on Windows and does not support pre-Volta GPUs
++(e.g. Pascal / GTX 10-series), so fall back to cv2.distanceTransform, which
++`edt_triton` is documented to match: cv2.distanceTransform(x, cv2.DIST_L2, 0).
++"""
++
++import cv2
++import numpy as np
++import torch
++
++_edt_triton = None
++try:
++    if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 7:
++        from sam3.model.edt import edt_triton as _edt_triton
++except ImportError:
++    _edt_triton = None
++
++
++def edt_cv2(data: torch.Tensor) -> torch.Tensor:
++    assert data.dim() == 3
++    arr = data.detach().to("cpu", torch.uint8).numpy()
++    out = np.stack(
++        [cv2.distanceTransform(m, cv2.DIST_L2, cv2.DIST_MASK_PRECISE) for m in arr]
++    )
++    return torch.from_numpy(out).to(device=data.device, dtype=torch.float32)
++
++
++def edt(data: torch.Tensor) -> torch.Tensor:
++    if _edt_triton is not None and data.is_cuda:
++        return _edt_triton(data)
++    return edt_cv2(data)
+diff --git a/models/sam3/sam3/model/sam3_tracker_utils.py b/models/sam3/sam3/model/sam3_tracker_utils.py
+index 7afc70a..d3c0409 100644
+--- a/models/sam3/sam3/model/sam3_tracker_utils.py
++++ b/models/sam3/sam3/model/sam3_tracker_utils.py
+@@ -5,7 +5,7 @@ import torch
+ import torch.nn.functional as F
+ from numpy.typing import NDArray
+ 
+-from sam3.model.edt import edt_triton
++from sam3.model.edt_dispatch import edt as edt_triton  # Triton or CPU fallback
+ 
+ 
+ def sample_box_points(
+diff --git a/models/sam3/sam3/model/sam3_tracking_predictor.py b/models/sam3/sam3/model/sam3_tracking_predictor.py
+index 32d0747..66111c3 100644
+--- a/models/sam3/sam3/model/sam3_tracking_predictor.py
++++ b/models/sam3/sam3/model/sam3_tracking_predictor.py
+@@ -1,6 +1,7 @@
+ # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved
+ 
+ import logging
++import os
+ from collections import OrderedDict
+ 
+ import torch
+@@ -46,8 +47,18 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
+         self.max_point_num_in_prompt_enc = max_point_num_in_prompt_enc
+         self.non_overlap_masks_for_output = non_overlap_masks_for_output
+ 
+-        self.bf16_context = torch.autocast(device_type="cuda", dtype=torch.bfloat16)
++        # SAM3_AUTOCAST_DTYPE=bf16 (default) | fp16 | off. bf16 is emulated (slow) on
++        # pre-Ampere GPUs such as Pascal, where fp16 or off can be much faster.
++        _ac = os.environ.get("SAM3_AUTOCAST_DTYPE", "bf16").lower()
++        self.bf16_context = torch.autocast(
++            device_type="cuda",
++            dtype=torch.float16 if _ac == "fp16" else torch.bfloat16,
++            enabled=_ac != "off",
++        )
+         self.bf16_context.__enter__()  # keep using for the entire model process
++        # Memory features are stored compressed to bf16; without autocast the fp32
++        # layers that read them back would see a dtype mismatch, so keep fp32 then.
++        self.maskmem_storage_dtype = torch.bfloat16 if _ac != "off" else torch.float32
+ 
+         self.iter_use_prev_mask_pred = True
+         self.add_all_frames_to_correct_as_cond = True
+@@ -1098,7 +1109,7 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
+         storage_device = inference_state["storage_device"]
+         maskmem_features = current_out["maskmem_features"]
+         if maskmem_features is not None:
+-            maskmem_features = maskmem_features.to(torch.bfloat16)
++            maskmem_features = maskmem_features.to(self.maskmem_storage_dtype)
+             maskmem_features = maskmem_features.to(storage_device, non_blocking=True)
+         pred_masks_gpu = current_out["pred_masks"]
+         pred_masks = pred_masks_gpu.to(storage_device, non_blocking=True)
+@@ -1149,7 +1160,7 @@ class Sam3TrackerPredictor(Sam3TrackerBase):
+ 
+         # optionally offload the output to CPU memory to save GPU space
+         storage_device = inference_state["storage_device"]
+-        maskmem_features = maskmem_features.to(torch.bfloat16)
++        maskmem_features = maskmem_features.to(self.maskmem_storage_dtype)
+         maskmem_features = maskmem_features.to(storage_device, non_blocking=True)
+         # "maskmem_pos_enc" is the same across frames, so we only need to store one copy of it
+         maskmem_pos_enc = self._get_maskmem_pos_enc(
+diff --git a/models/sam_3d_body/sam_3d_body/build_models.py b/models/sam_3d_body/sam_3d_body/build_models.py
+index faebd6c..6720097 100644
+--- a/models/sam_3d_body/sam_3d_body/build_models.py
++++ b/models/sam_3d_body/sam_3d_body/build_models.py
+@@ -23,6 +23,15 @@ def load_sam_3d_body(checkpoint_path: str = "", device: str = "cuda", mhr_path:
+     # Disable face for inference
+     model_cfg.defrost()
+     model_cfg.MODEL.MHR_HEAD.MHR_MODEL_PATH = mhr_path
++    # Optional backbone precision override: SAM3DB_BACKBONE_DTYPE=bf16|fp16|fp32.
++    # The release config uses bf16, which is emulated (slow, memory-heavy) on
++    # pre-Ampere GPUs such as Pascal.
++    _dt = os.environ.get("SAM3DB_BACKBONE_DTYPE", "").lower()
++    if _dt == "fp32":
++        model_cfg.TRAIN.USE_FP16 = False
++    elif _dt in ("fp16", "bf16"):
++        model_cfg.TRAIN.USE_FP16 = True
++        model_cfg.TRAIN.FP16_TYPE = "float16" if _dt == "fp16" else "bfloat16"
+     model_cfg.freeze()
+ 
+     # Initialze the model
+diff --git a/models/sam_3d_body/sam_3d_body/models/meta_arch/sam3d_body.py b/models/sam_3d_body/sam_3d_body/models/meta_arch/sam3d_body.py
+index d11e8d7..2530b09 100644
+--- a/models/sam_3d_body/sam_3d_body/models/meta_arch/sam3d_body.py
++++ b/models/sam_3d_body/sam_3d_body/models/meta_arch/sam3d_body.py
+@@ -2173,14 +2173,18 @@ class SAM3DBody(BaseModel):
+             #     # kalman_cfg=kalman_cfg,
+             # )
+ 
+-            pose_output["mhr"] = kalman_smooth_mhr_params_per_obj_id_adaptive(
+-                mhr_dict=pose_output["mhr"],
+-                num_frames=len(img_list),
+-                frame_obj_ids=id_batch,
+-                keys_to_smooth=["body_pose", "hand"],
+-                kalman_cfg=None,
+-                vis_flags=occ_dict
+-            )
++            # SAM3DB_TEMPORAL_SMOOTH=off: skip the in-batch Kalman / EMA smoothing (it restarts every
++            # batch) and return raw per-frame estimates, for smoothing the whole clip offline.
++            temporal_smooth = os.environ.get("SAM3DB_TEMPORAL_SMOOTH", "on").lower() not in ("off", "0", "false")
++            if temporal_smooth:
++                pose_output["mhr"] = kalman_smooth_mhr_params_per_obj_id_adaptive(
++                    mhr_dict=pose_output["mhr"],
++                    num_frames=len(img_list),
++                    frame_obj_ids=id_batch,
++                    keys_to_smooth=["body_pose", "hand"],
++                    kalman_cfg=None,
++                    vis_flags=occ_dict
++                )
+ 
+             # -----------------
+             # keep shape & scale same as the first frame
+@@ -2212,13 +2216,14 @@ class SAM3DBody(BaseModel):
+ 
+             # # -----------------
+             # # smooth global rot
+-            pose_output["mhr"] = ema_smooth_global_rot_per_obj_id_adaptive(
+-                mhr_dict=pose_output["mhr"],
+-                num_frames=len(img_list),
+-                frame_obj_ids=id_batch,
+-                vis_flags=occ_dict,
+-                key_name="global_rot",
+-            )
++            if temporal_smooth:
++                pose_output["mhr"] = ema_smooth_global_rot_per_obj_id_adaptive(
++                    mhr_dict=pose_output["mhr"],
++                    num_frames=len(img_list),
++                    frame_obj_ids=id_batch,
++                    vis_flags=occ_dict,
++                    key_name="global_rot",
++                )
+ 
+             verts, j3d, jcoords, mhr_model_params, joint_global_rots = (
+                 self.head_pose.mhr_forward(
+diff --git a/models/sam_3d_body/sam_3d_body/visualization/renderer.py b/models/sam_3d_body/sam_3d_body/visualization/renderer.py
+index d85e4eb..2d56912 100644
+--- a/models/sam_3d_body/sam_3d_body/visualization/renderer.py
++++ b/models/sam_3d_body/sam_3d_body/visualization/renderer.py
+@@ -2,7 +2,10 @@
+ 
+ import os
+ 
+-if "PYOPENGL_PLATFORM" not in os.environ:
++import sys
++
++# EGL is Linux-only; on Windows/macOS pyrender uses its native (pyglet) context.
++if "PYOPENGL_PLATFORM" not in os.environ and sys.platform.startswith("linux"):
+     os.environ["PYOPENGL_PLATFORM"] = "egl"
+ from typing import List, Optional
+ 
+diff --git a/utils/image2video.py b/utils/image2video.py
+index a16d2c8..337ed09 100644
+--- a/utils/image2video.py
++++ b/utils/image2video.py
+@@ -62,7 +62,8 @@ def jpg_folder_to_mp4(folder: str, output_filename: str, fps: int = 25):
+         raise ValueError(f"No image files found in folder: {folder}")
+ 
+     # Sort by filename
+-    img_paths = sorted(img_paths)
++    # dedupe: on case-insensitive filesystems (Windows) "*.jpg" and "*.JPG" match the same files
++    img_paths = sorted({os.path.normcase(os.path.abspath(p)): p for p in img_paths}.values())
+ 
+     # Read the first image to determine resolution
+     first_img = cv2.imread(img_paths[0])
+diff --git a/utils/jpg2mp4.py b/utils/jpg2mp4.py
+index dfed9c0..5e181d6 100644
+--- a/utils/jpg2mp4.py
++++ b/utils/jpg2mp4.py
+@@ -25,7 +25,8 @@ def jpg_folder_to_mp4(folder: str, output_filename: str, fps: int = 25):
+         raise ValueError(f"No JPG images found in folder: {folder}")
+ 
+     # Sort by filename
+-    img_paths = sorted(img_paths)
++    # dedupe: on case-insensitive filesystems (Windows) "*.jpg" and "*.JPG" match the same files
++    img_paths = sorted({os.path.normcase(os.path.abspath(p)): p for p in img_paths}.values())
+ 
+     # Read the first image to determine resolution
+     first_img = cv2.imread(img_paths[0])

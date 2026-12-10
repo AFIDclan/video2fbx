@@ -1,0 +1,19 @@
+# environments, third-party code and model weights: install.py recreates them
+.venv/
+third_party/
+assets/mhr/
+
+# footage, test runs and experiments
+scratch/
+
+# outputs dropped in the repo
+/out/
+/*.mp4
+/*.mov
+*.fbx
+*.blend
+*.blend1
+
+__pycache__/
+*.pyc
+.lprof/
