@@ -145,9 +145,18 @@ def stage_body4d(args, video, work):
     """Masks, then body estimates, each in a fresh process (an 8 GB card can't fit SAM-3D-Body in
     the memory the tracking stage leaves behind)."""
     out = os.path.join(work, "body4d")
-    if args.resume and os.path.isfile(os.path.join(out, "run.json")):
-        log("2/5 body4d: reusing " + out)
-        return out
+    run_json = os.path.join(out, "run.json")
+    if args.resume and os.path.isfile(run_json):
+        cam = json.load(open(run_json)).get("camera", {})
+        want = dict(focal_source="given" if args.focal_mm else args.fov_model, focal_mm_given=args.focal_mm,
+                    per_batch_fov=bool(args.per_batch_fov))
+        have = dict(focal_source=cam.get("focal_source", "moge2"), focal_mm_given=cam.get("focal_mm_given"),
+                    per_batch_fov=cam.get("per_batch_fov", False))
+        if have == want:
+            log("2/5 body4d: reusing " + out)
+            return out
+        log(f"2/5 body4d: focal length settings changed ({have} -> {want}); redoing the body estimates")
+        shutil.rmtree(os.path.join(work, "smoothed"), ignore_errors=True)
     base = [SB4D_PY, os.path.join(PIPE, "run_body4d.py"), "--input_video", video, "--output_dir", out,
             "--vram", args.vram, "--fps", str(args.fps)]
     if args.resume and os.path.isfile(os.path.join(out, "tracking.json")):
@@ -162,6 +171,10 @@ def stage_body4d(args, video, work):
         cmd += ["--batch_size", str(args.batch_size)]
     if args.per_batch_fov:
         cmd.append("--per_batch_fov")
+    if args.focal_mm:
+        cmd += ["--focal_mm", str(args.focal_mm)]
+    else:
+        cmd += ["--fov_model", args.fov_model]
     run(cmd, os.path.join(work, "logs", "2b_reconstruct.log"), cwd=SB4D)
     return out
 
@@ -204,6 +217,14 @@ def stage_fbx(args, blender, motion, fbx, pid, work):
 
 
 # ---------------------------------------------------------------- metadata
+def focal_source(cam):
+    if cam.get("focal_source") == "given":
+        return f"given: {cam['focal_mm_given']} mm on a 36 mm-wide sensor"
+    name = {"moge1": "MoGe-1", "moge2": "MoGe-2"}.get(cam.get("focal_source"), "MoGe-2")  # older runs: MoGe-2
+    return (f"{name} estimate on frame {cam['fov_frame']}"
+            + (" (re-estimated per batch)" if cam["per_batch_fov"] else ""))
+
+
 def metadata(args, src, vid, body4d, people, blender):
     run_info = json.load(open(os.path.join(body4d, "run.json")))
     p0 = people[0]["info"]
@@ -231,8 +252,7 @@ def metadata(args, src, vid, body4d, people, blender):
             width=w, height=h, fx=f, fy=f, cx=w / 2, cy=h / 2,
             K=[[f, 0, w / 2], [0, f, h / 2], [0, 0, 1]],
             focal_length_mm_36mm_sensor=round(f * 36 / w, 3), hfov_deg=cam["hfov_deg"], vfov_deg=cam["vfov_deg"],
-            focal_source=f"MoGe-2 estimate on frame {run_info['camera']['fov_frame']}"
-                         + (" (re-estimated per batch)" if run_info["camera"]["per_batch_fov"] else ""),
+            focal_source=focal_source(run_info["camera"]),
             position_m=cam["position_m"], height_above_ground_m=cam["height_above_ground_m"],
             pitch_deg=cam["pitch_deg"], roll_deg=cam["roll_deg"],
             world_from_camera_blender=cam["world_from_camera_blender"],
@@ -284,6 +304,11 @@ def main():
     g.add_argument("--max-people", type=int, default=1, help="track up to N people, largest first")
     g.add_argument("--per-batch-fov", action="store_true",
                    help="re-estimate the focal length per batch (zooming camera); default: once")
+    g.add_argument("--focal-mm", type=float,
+                   help="the camera's focal length, in mm on a 36 mm-wide (full-frame) sensor; skips estimation")
+    g.add_argument("--fov-model", choices=["moge1", "moge2"], default="moge1",
+                   help="focal length estimator: moge1 (MIT weights) or moge2 (non-commercial weights, "
+                        "download it yourself)")
     g = ap.add_argument_group("smoothing")
     g.add_argument("--sigma-deg", type=float, default=2.0, help="trust in a fully visible joint (lower = follow it)")
     g.add_argument("--accel-deg", type=float, default=10.0, help="allowed joint acceleration per 30 fps frame^2 "
@@ -303,6 +328,10 @@ def main():
     g.add_argument("--resume", action="store_true", help="reuse finished stages in the work dir")
     g.add_argument("--clean", action="store_true", help="delete the work dir when done")
     args = ap.parse_args()
+    if args.focal_mm is not None and args.focal_mm <= 0:
+        ap.error("--focal-mm must be positive")
+    if args.focal_mm and args.per_batch_fov:
+        ap.error("--focal-mm and --per-batch-fov don't go together")
     for stream in (sys.stdout, sys.stderr):   # progress bars use block characters a cp1252 console can't show
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")

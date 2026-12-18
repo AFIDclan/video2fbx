@@ -8,7 +8,7 @@ Steps:
   1. tools        git, uv, ffmpeg / ffprobe on PATH; Blender 4.2+ (checked, not installed)
   2. sam-body4d   cloned to third_party/sam-body4d at a pinned commit + patches/sam-body4d-lowvram.patch
   3. capture env  third_party/sam-body4d/.venv: Python 3.12, torch 2.8 + CUDA 12.6, SAM-3, SAM-3D-Body,
-                  MoGe-2, detectron2 (built from source: needs the CUDA toolkit, and on Windows Visual
+                  MoGe, detectron2 (built from source: needs the CUDA toolkit, and on Windows Visual
                   Studio 2022 C++ build tools)
   4. checkpoints  from Hugging Face. facebook/sam3 and facebook/sam-3d-body-dinov3 are gated: request
                   access on their pages, then `hf auth login` once before running this
@@ -47,7 +47,7 @@ CKPT = os.path.join(SB4D, "checkpoints")
 CHECKPOINTS = [  # (Hugging Face repo, files, folder under checkpoints/)
     ("facebook/sam3", ["sam3.pt"], "sam3"),
     ("facebook/sam-3d-body-dinov3", ["model.ckpt", "model_config.yaml", "assets/mhr_model.pt"], "sam-3d-body-dinov3"),
-    ("Ruicheng/moge-2-vitl-normal", ["model.pt"], "moge-2-vitl-normal"),
+    ("Ruicheng/moge-vitl", ["model.pt"], "moge-vitl"),  # MoGe-1: MIT weights (MoGe-2's are non-commercial)
 ]
 
 CHECK = False
@@ -162,7 +162,8 @@ def build_detectron2():
 
 
 def checkpoints():
-    hf = os.path.join(SB4D, ".venv", BIN, "hf" + EXE)
+    # the CLI as a module: uv's hf.exe launcher breaks when the venv's Python is moved or upgraded
+    hf = [SB4D_PY, "-m", "huggingface_hub.cli.hf"]
     for repo, files, sub in CHECKPOINTS:
         d = os.path.join(CKPT, sub)
         missing = [f for f in files if not os.path.isfile(os.path.join(d, f))]
@@ -171,13 +172,13 @@ def checkpoints():
             continue
         if not todo("checkpoints", f"{repo}: {', '.join(missing)}"):
             continue
-        if not os.path.isfile(hf):
+        if not ok(hf + ["version"]):
             raise SystemExit("the hf CLI is missing from the capture env; run install.py again after it is set up")
         try:
-            sh([hf, "download", repo, *missing, "--local-dir", d])
+            sh(hf + ["download", repo, *missing, "--local-dir", d])
         except subprocess.CalledProcessError:
             raise SystemExit(f"download of {repo} failed. If it is gated: request access at "
-                             f"https://huggingface.co/{repo}, run `{hf} auth login`, then re-run install.py")
+                             f"https://huggingface.co/{repo}, run `{' '.join(hf)} auth login`, then re-run install.py")
 
 
 def export_env():

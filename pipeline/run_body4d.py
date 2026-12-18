@@ -18,10 +18,13 @@ this runs them one at a time:
 
   1. ViTDet-H      -> person boxes on the first frame where a person is found
   2. SAM-3 tracker -> per-frame masks
-  3. SAM-3D-Body + MoGe-2 -> per-frame MHR estimates (camera intrinsics from MoGe-2)
+  3. SAM-3D-Body + MoGe -> per-frame MHR estimates (camera intrinsics from MoGe, or --focal_mm)
+
+MoGe-1 (MIT weights) estimates the focal length by default instead of upstream's MoGe-2, whose
+weights are CC BY-NC-SA 4.0 (non-commercial); --fov_model moge2 still uses it if downloaded.
 
 --vram picks how hard to squeeze memory:
-  low   (8 GB cards)  SAM-3 keeps video frames and tracking state in system RAM; MoGe-2 runs
+  low   (8 GB cards)  SAM-3 keeps video frames and tracking state in system RAM; MoGe runs
                       once and is freed; SAM-3D-Body batch 32 (6.3 GB peak on a GTX 1070).
   high  (16 GB+)      everything stays on the GPU; SAM-3D-Body batch 64 (the release setting).
   auto  low if the GPU has under 16 GB.
@@ -59,7 +62,7 @@ from omegaconf import OmegaConf  # noqa: E402
 from PIL import Image  # noqa: E402
 
 VRAM_PRESETS = {
-    # offload: SAM-3 video frames + tracking state in system RAM; keep_fov: MoGe-2 stays loaded
+    # offload: SAM-3 video frames + tracking state in system RAM; keep_fov: MoGe stays loaded
     "low": dict(batch_size=32, offload=True, keep_fov=False),
     "high": dict(batch_size=64, offload=False, keep_fov=True),
 }
@@ -99,6 +102,12 @@ def set_precision():
                 sam3dbody_backbone=os.environ.get("SAM3DB_BACKBONE_DTYPE", "config (bf16)"))
 
 
+FOV_MODELS = {  # --fov_model -> (checkpoint folder under --ckpt_root, module, Hugging Face repo, weights' license)
+    "moge1": ("moge-vitl", "moge.model.v1", "Ruicheng/moge-vitl", "MIT"),
+    "moge2": ("moge-2-vitl-normal", "moge.model.v2", "Ruicheng/moge-2-vitl-normal", "CC BY-NC-SA 4.0: non-commercial"),
+}
+
+
 class FixedIntrinsics:
     """Stands in for FOVEstimator: returns one precomputed K for every frame."""
 
@@ -107,6 +116,32 @@ class FixedIntrinsics:
 
     def get_cam_intrinsics(self, img, **kwargs):
         return self.cam_int.clone()
+
+
+class MoGeFOV:
+    """Stands in for upstream's FOVEstimator, which only loads MoGe-2; this loads either version."""
+
+    def __init__(self, name, ckpt_root, device):
+        import importlib
+        from models.sam_3d_body.tools.build_fov_estimator import run_moge
+
+        folder, module, repo, lic = FOV_MODELS[name]
+        path = os.path.join(ckpt_root, folder, "model.pt")
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"checkpoint missing: {path} (`hf download {repo} model.pt --local-dir "
+                                    f"{os.path.dirname(path)}`; weights licensed {lic})")
+        print(f"[FOV] {name}: {repo} ({lic})", flush=True)
+        self.model = importlib.import_module(module).MoGeModel.from_pretrained(path).to(device).eval()
+        self.run, self.device = run_moge, device
+
+    def get_cam_intrinsics(self, img, **kwargs):
+        return self.run(self.model, img, self.device)
+
+
+def intrinsics_from_mm(focal_mm, width, height):
+    """K (1, 3, 3) for a focal length given in mm on a 36 mm-wide (full-frame) sensor."""
+    f = focal_mm / 36.0 * width
+    return torch.tensor([[[f, 0.0, width / 2], [0.0, f, height / 2], [0.0, 0.0, 1.0]]], dtype=torch.float32)
 
 
 def list_frames(input_video):
@@ -244,19 +279,25 @@ def reuse_masks(output_dir):
 
 def run_reconstruction(app, cfg, args, preset, get_frame, start_idx, obj_ids):
     from models.sam_3d_body.sam_3d_body import load_sam_3d_body, SAM3DBodyEstimator
-    from models.sam_3d_body.tools.build_fov_estimator import FOVEstimator
 
-    fov = FOVEstimator(name="moge2", device=oa.device, path=cfg.sam_3d_body["fov_path"])
-    cam_int = fov.get_cam_intrinsics(get_frame(start_idx))
-    focal = float(cam_int[0, 0, 0])
-    if args.per_batch_fov:
-        print(f"[FOV] re-estimated per batch (frame {start_idx}: f={focal:.1f} px)", flush=True)
-    else:
-        print(f"[FOV] fixed intrinsics from frame {start_idx}: f={focal:.1f} px", flush=True)
-        if not preset["keep_fov"]:
-            del fov
-            free_gpu()
+    if args.focal_mm:
+        h, w = get_frame(start_idx).shape[:2]
+        cam_int = intrinsics_from_mm(args.focal_mm, w, h)
+        focal = float(cam_int[0, 0, 0])
+        print(f"[FOV] given: {args.focal_mm} mm full-frame -> f={focal:.1f} px", flush=True)
         fov = FixedIntrinsics(cam_int)
+    else:
+        fov = MoGeFOV(args.fov_model, cfg.paths.ckpt_root, oa.device)
+        cam_int = fov.get_cam_intrinsics(get_frame(start_idx))
+        focal = float(cam_int[0, 0, 0])
+        if args.per_batch_fov:
+            print(f"[FOV] re-estimated per batch (frame {start_idx}: f={focal:.1f} px)", flush=True)
+        else:
+            print(f"[FOV] fixed intrinsics from frame {start_idx}: f={focal:.1f} px", flush=True)
+            if not preset["keep_fov"]:
+                del fov
+                free_gpu()
+            fov = FixedIntrinsics(cam_int)
     model, model_cfg = load_sam_3d_body(cfg.sam_3d_body["ckpt_path"], device=oa.device,
                                         mhr_path=cfg.sam_3d_body["mhr_path"])
     app.sam3_3d_body_model = SAM3DBodyEstimator(sam_3d_body_model=model, model_cfg=model_cfg,
@@ -266,7 +307,8 @@ def run_reconstruction(app, cfg, args, preset, get_frame, start_idx, obj_ids):
     with torch.autocast("cuda", enabled=False):
         app.on_4d_generation()
     log_vram("4d done")
-    return dict(focal_px=focal, fov_frame=start_idx, per_batch_fov=bool(args.per_batch_fov))
+    return dict(focal_px=focal, fov_frame=start_idx, per_batch_fov=bool(args.per_batch_fov),
+                focal_source="given" if args.focal_mm else args.fov_model, focal_mm_given=args.focal_mm)
 
 
 def main():
@@ -282,8 +324,16 @@ def main():
     ap.add_argument("--reuse_masks", action="store_true", help="same as --stage reconstruct")
     ap.add_argument("--fps", type=float, default=None, help="preview video fps (default: source fps, else 30)")
     ap.add_argument("--per_batch_fov", action="store_true",
-                    help="re-estimate intrinsics per batch with MoGe-2 (zooming camera); default: once")
+                    help="re-estimate intrinsics per batch (zooming camera); default: once")
+    ap.add_argument("--fov_model", choices=sorted(FOV_MODELS), default="moge1",
+                    help="focal length estimator: moge1 (MIT weights, default) or moge2 (non-commercial weights)")
+    ap.add_argument("--focal_mm", type=float, default=None,
+                    help="known focal length, in mm on a 36 mm-wide (full-frame) sensor; skips estimation")
     args = ap.parse_args()
+    if args.focal_mm is not None and args.focal_mm <= 0:
+        ap.error("--focal_mm must be positive")
+    if args.focal_mm and args.per_batch_fov:
+        ap.error("--focal_mm and --per_batch_fov don't go together")
 
     mode = resolve_vram_mode(args.vram)
     preset = dict(VRAM_PRESETS[mode])
@@ -298,7 +348,7 @@ def main():
     cfg.paths.ckpt_root = os.path.abspath(args.ckpt_root).replace("\\", "/")
     cfg.completion.enable = False
     for k in ("sam3", "sam_3d_body"):
-        for key in ("ckpt_path", "mhr_path", "fov_path"):
+        for key in ("ckpt_path", "mhr_path"):  # the MoGe checkpoint is checked when it's loaded
             p = cfg[k].get(key)
             if p and not os.path.exists(p):
                 raise FileNotFoundError(f"checkpoint missing: {p} (run install.py)")

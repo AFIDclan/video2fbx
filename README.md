@@ -20,7 +20,7 @@ out/
 | stage | what | runs in |
 |---|---|---|
 | 1. video | ffmpeg retimes slow-mo to real time (`--speed`), resamples to `--fps`, trims and downscales | ffmpeg |
-| 2. body4d | [sam-body4d](https://github.com/gaomingqi/sam-body4d): ViTDet finds the person; SAM-3 tracks a mask through the clip; MoGe-2 estimates the focal length; SAM-3D-Body fits the MHR body model to every frame | `third_party/sam-body4d/.venv` |
+| 2. body4d | [sam-body4d](https://github.com/gaomingqi/sam-body4d): ViTDet finds the person; SAM-3 tracks a mask through the clip; MoGe-1 estimates the focal length (or give it with `--focal-mm`); SAM-3D-Body fits the MHR body model to every frame | `third_party/sam-body4d/.venv` |
 | 3. smooth | Smooths the whole clip, trusting each joint by how much of it the camera can see (see below) | `.venv` |
 | 4. prepare | Builds the motion file; fits the ground plane to the feet's contacts → camera height, pitch and roll; sets up a Z-up world | `.venv` |
 | 5. fbx | Blender builds the armature, skinned mesh and camera, then exports the FBX | Blender |
@@ -67,6 +67,8 @@ python video2fbx.py <video> <out_dir> [options]
 | `--batch-size` | from `--vram` | SAM-3D-Body batch size. |
 | `--max-people N` | 1 | Track up to N people, largest first; you get one FBX each, all in the same world. |
 | `--per-batch-fov` | off | Re-estimate the focal length per batch, for a zooming camera. |
+| `--focal-mm F` | | The camera's focal length, if you know it, in mm on a 36 mm-wide (full-frame) sensor; skips estimation. It's the same unit as `focal_length_mm_36mm_sensor` in the output JSON. A phone's "26 mm equivalent" is usually measured on the diagonal of its 4:3 photo frame, so it doesn't carry over directly to 16:9 video. |
+| `--fov-model` | moge1 | Focal length estimator. `moge2` is upstream's choice, but its weights are non-commercial and `install.py` doesn't download them. |
 | `--world ground\|camera` | ground | **ground**: Z up, feet on z = 0. **camera**: the raw camera frame (camera at the origin looking +Y). |
 | `--origin subject\|camera` | subject | Put the world origin under the subject's first position, or under the camera. |
 | `--no-mesh`, `--blend` | | Export the armature and camera only; or also save the `.blend`. |
@@ -130,7 +132,7 @@ You need:
    [facebook/sam-3d-body-dinov3](https://huggingface.co/facebook/sam-3d-body-dinov3).
 2. Log in once:
    ```
-   third_party/sam-body4d/.venv/Scripts/hf auth login
+   third_party/sam-body4d/.venv/Scripts/python -m huggingface_hub.cli.hf auth login
    ```
    This needs the capture env to exist, so run `install.py` first and repeat it after logging in.
 3. Run the installer:
@@ -161,9 +163,12 @@ These are what was checked when the pipeline was assembled; check them again bef
   - SAM 3 and SAM 3D Body: SAM License, which allows commercial use.
   - MHR: Apache 2.0.
   - detectron2 and the ViTDet weights: Apache 2.0.
-  - MoGe-2: MIT code; check the weights' model card.
+  - DINOv3 (SAM-3D-Body's backbone): DINOv3 License, which allows commercial use.
+  - MoGe: MIT code. The `Ruicheng/moge-vitl` (MoGe-1) weights used by default are MIT.
 - **Left out, for licence reasons:**
   - sam-body4d's occlusion completion, because Depth-Anything-V2-Large is CC-BY-NC.
+  - MoGe-2, upstream's focal length estimator: every MoGe-2 checkpoint is CC BY-NC-SA 4.0.
+    `--fov-model moge2` still runs it for non-commercial work if you download it yourself.
   - GVHMR, which is non-commercial.
 
 `scratch/` (gitignored) holds the experiments that led here: the hero retarget and compositing,
