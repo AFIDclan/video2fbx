@@ -104,7 +104,7 @@ def set_precision():
 
 FOV_MODELS = {  # --fov_model -> (checkpoint folder under --ckpt_root, module, Hugging Face repo, weights' license)
     "moge1": ("moge-vitl", "moge.model.v1", "Ruicheng/moge-vitl", "MIT"),
-    "moge2": ("moge-2-vitl-normal", "moge.model.v2", "Ruicheng/moge-2-vitl-normal", "CC BY-NC-SA 4.0: non-commercial"),
+    "moge2": ("moge-2-vitl-normal", "moge.model.v2", "microsoft/moge-2-vitl-normal", "CC BY-NC-SA 4.0: non-commercial"),
 }
 
 
