@@ -162,7 +162,9 @@ These are what was checked when the pipeline was assembled; check them again bef
   - sam-body4d: MIT.
   - SAM 3 and SAM 3D Body: SAM License, which allows commercial use.
   - MHR: Apache 2.0.
-  - detectron2 and the ViTDet weights: Apache 2.0.
+  - detectron2: Apache 2.0. The ViTDet-H weights come from the detectron2 model zoo, whose
+    downloads are CC BY-SA 3.0: commercial use is allowed, with attribution, and share-alike
+    if you redistribute the weights.
   - DINOv3 (SAM-3D-Body's backbone): DINOv3 License, which allows commercial use.
   - MoGe: MIT code. The `Ruicheng/moge-vitl` (MoGe-1) weights used by default are MIT.
 - **Left out, for licence reasons:**
